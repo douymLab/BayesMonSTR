@@ -2,6 +2,8 @@ import numpy as np
 from scipy.special import logsumexp
 import config_params
 from functools import lru_cache
+from collections import OrderedDict
+import os
 
 HAP_ALIGNMENT = config_params.HAP_ALIGNMENT
 CONSIDER_INS_BASEQ = HAP_ALIGNMENT["CONSIDER_INS_BASEQ"]  # True
@@ -11,6 +13,117 @@ IMPOSSIBLE_INS_RATE = HAP_ALIGNMENT["IMPOSSIBLE_INS_RATE"]  # np.log(10**-9)
 # HACK: For default steps and max step limitation for KeyErrors
 # DEBUG: (1-Q) / 3
 MAX_LIK_INS_BASEQ = True
+
+_GEOMETRY_MAX_ENTRIES = 64
+_GEOMETRY_MAX_BYTES = 8 * 1024 * 1024
+_GEOMETRY_PID = os.getpid()
+_GEOMETRY_CACHE = OrderedDict()
+_GEOMETRY_BYTES = 0
+_GEOMETRY_STATS = dict(queries=0, hits=0, misses=0, bypasses=0,
+                       peak_bytes=0, peak_entries=0)
+
+
+def reset_feature_alignment_cache(reset_stats=False):
+    global _GEOMETRY_BYTES, _GEOMETRY_PID
+    _GEOMETRY_CACHE.clear()
+    _GEOMETRY_BYTES = 0
+    _GEOMETRY_PID = os.getpid()
+    if reset_stats:
+        for name in _GEOMETRY_STATS:
+            _GEOMETRY_STATS[name] = 0
+
+
+def feature_alignment_cache_stats():
+    return dict(_GEOMETRY_STATS, current_bytes=_GEOMETRY_BYTES,
+                current_entries=len(_GEOMETRY_CACHE))
+
+
+def _alignment_geometry(kind, hap, read):
+    global _GEOMETRY_BYTES
+    if os.getpid() != _GEOMETRY_PID:
+        reset_feature_alignment_cache(reset_stats=True)
+    _GEOMETRY_STATS['queries'] += 1
+    if not isinstance(hap, str) or not isinstance(read, str):
+        _GEOMETRY_STATS['bypasses'] += 1
+        return None
+    key = (kind, hap, read)
+    if key in _GEOMETRY_CACHE:
+        _GEOMETRY_STATS['hits'] += 1
+        _GEOMETRY_CACHE.move_to_end(key)
+        return _GEOMETRY_CACHE[key]
+    _GEOMETRY_STATS['misses'] += 1
+    size = len(hap) - len(read) if kind == 'deletion' else len(read) - len(hap)
+    count = len(read) + 1 if kind == 'deletion' else len(hap) + 1
+    estimate = 4 * (len(hap) + len(read))
+    estimate += count * (len(read) if kind == 'deletion' else len(hap) + 10 * size)
+    if size <= 0 or estimate > _GEOMETRY_MAX_BYTES:
+        _GEOMETRY_STATS['bypasses'] += 1
+        return None
+    while _GEOMETRY_CACHE and (
+        len(_GEOMETRY_CACHE) >= _GEOMETRY_MAX_ENTRIES
+        or _GEOMETRY_BYTES + estimate > _GEOMETRY_MAX_BYTES
+    ):
+        _, removed = _GEOMETRY_CACHE.popitem(last=False)
+        _GEOMETRY_BYTES -= removed['bytes']
+    hap_array = np.array(list(hap))
+    read_array = np.array(list(read))
+    positions = []
+    try:
+        for position in np.arange(0, count):
+            indices = np.arange(position, position + size)
+            left = right = None
+            if kind == 'deletion':
+                alignment = np.delete(hap_array, indices) == read_array
+                indices = None
+            else:
+                alignment = np.delete(read_array, indices) == hap_array
+                inserted = read_array[position:position + size]
+                if size <= len(hap_array):
+                    if position < size:
+                        right = inserted == hap_array[position:position + size]
+                    elif position <= len(hap_array) - size:
+                        left = inserted == hap_array[position - size:position]
+                        right = inserted == hap_array[position:position + size]
+                    else:
+                        left = inserted == hap_array[position - size:position]
+            positions.append((alignment, left, right, indices))
+    except (ValueError, TypeError, IndexError, Warning):
+        # Let the unchanged per-position path retain its original error handling.
+        _GEOMETRY_STATS['bypasses'] += 1
+        return None
+    arrays = [hap_array, read_array]
+    arrays.extend(value for row in positions for value in row if isinstance(value, np.ndarray))
+    payload = sum(value.nbytes for value in arrays)
+    for value in arrays:
+        value.setflags(write=False)
+    if payload > _GEOMETRY_MAX_BYTES:
+        _GEOMETRY_STATS['bypasses'] += 1
+        return None
+    geometry = dict(hap=hap_array, read=read_array, positions=tuple(positions), bytes=payload)
+    _GEOMETRY_CACHE[key] = geometry
+    _GEOMETRY_BYTES += payload
+    _GEOMETRY_STATS['peak_bytes'] = max(_GEOMETRY_STATS['peak_bytes'], _GEOMETRY_BYTES)
+    _GEOMETRY_STATS['peak_entries'] = max(_GEOMETRY_STATS['peak_entries'], len(_GEOMETRY_CACHE))
+    return geometry
+
+
+def _alignment_log_probability(alignment, accuracy):
+    if (
+        isinstance(alignment, np.ndarray)
+        and alignment.ndim == 1
+        and alignment.dtype == np.bool_
+        and np.ndim(accuracy) == 1
+        and len(alignment) == len(accuracy)
+    ):
+        probabilities = np.array(accuracy, dtype=float)
+        mismatch = ~alignment
+        probabilities[mismatch] = (1 - probabilities[mismatch]) / 3
+        return np.sum(np.log(probabilities))
+    # Retain the original zip/truncation and exception behavior outside the fast path.
+    return np.sum(np.log(np.array(list(map(
+        lambda x, y: (1 - float(y)) / 3 if int(x) == 0 else float(y),
+        alignment, accuracy,
+    )))))
  
 
 # @lru_cache(maxsize=4096)
@@ -31,18 +144,8 @@ def no_stutter_str_alignment_add_mis_score(
     mis_score = len(alignment) - np.sum(alignment)
     max_alignment_length = len(alignment)
     stutter_error_likelihood = non_stutter_rate
-    sequencing_error_likelihood = np.sum(
-        np.log(
-            np.array(
-                list(
-                    map(
-                        lambda x, y: (1 - float(y)) / 3 if int(x) == 0 else float(y),
-                        alignment,
-                        reads_str_block_baseq_accuracy,
-                    )
-                )
-            )
-        )
+    sequencing_error_likelihood = _alignment_log_probability(
+        alignment, reads_str_block_baseq_accuracy
     )
     alignment_likelihood = (
         sequencing_error_likelihood + stutter_error_likelihood
@@ -61,39 +164,32 @@ def stutter_deletion_add_mis_score(
     # motif_length,
 ):
     deletion_size = len(hap) - len(reads_str_block)
-    hap = np.array(list(hap))
-    reads_str_block = np.array(list(reads_str_block))
+    geometry = _alignment_geometry('deletion', hap, reads_str_block)
+    hap = np.array(list(hap)) if geometry is None else geometry['hap']
+    reads_str_block = np.array(list(reads_str_block)) if geometry is None else geometry['read']
     reads_str_block_baseq_accuracy = np.array(reads_str_block_baseq_accuracy)
     all_deletion_location = len(hap) - deletion_size + 1
     sequencing_error_likelihood_list = []
     alignment_list = []
     for deletion_location in np.arange(0, all_deletion_location):
-        hap_deletion = np.delete(
-            hap,
-            np.arange(deletion_location, deletion_location + deletion_size),
-        )
-        alignment = hap_deletion == reads_str_block
-        alignment_list.append(alignment)
-        sequencing_error_likelihood = np.sum(
-            np.log(
-                np.array(
-                    list(
-                        map(
-                            lambda x, y: (1 - float(y)) / 3
-                            if int(x) == 0
-                            else float(y),
-                            alignment,
-                            reads_str_block_baseq_accuracy,
-                        )
-                    )
-                )
+        if geometry is None:
+            hap_deletion = np.delete(
+                hap,
+                np.arange(deletion_location, deletion_location + deletion_size),
             )
+            alignment = hap_deletion == reads_str_block
+        else:
+            alignment = geometry['positions'][deletion_location][0]
+        alignment_list.append(alignment)
+        sequencing_error_likelihood = _alignment_log_probability(
+            alignment, reads_str_block_baseq_accuracy
         )
         sequencing_error_likelihood_list.append(sequencing_error_likelihood)
 
-    total_sequencing_error_likelihood = logsumexp(
-        sequencing_error_likelihood_list
-    )
+    if not MAX_LIK_ALIGNMENT:
+        total_sequencing_error_likelihood = logsumexp(
+            sequencing_error_likelihood_list
+        )
     # if p_step == 1.0 and (deletion_size / motif_length) > 1:
     #     # stutter_error_likelihood=np.log(1e-9)+np.log(deletion_rate)
     #     p_step = 0.999
@@ -101,7 +197,10 @@ def stutter_deletion_add_mis_score(
     #     p_step = MAX_PGEOM
     # if deletion_rate == 0.0:
     #     deletion_rate = MIN_INDEL_RATE
-    stutter_error_likelihood = log_stutter_model_dic.get(steps, log_stutter_model_dic[min(log_stutter_model_dic.keys())])
+    if steps in log_stutter_model_dic:
+        stutter_error_likelihood = log_stutter_model_dic[steps]
+    else:
+        stutter_error_likelihood = log_stutter_model_dic[min(log_stutter_model_dic.keys())]
     # if in_or_out_frame == "in_frame":
     # stutter_error_likelihood = log_stutter_model_dic[-(deletion_size / motif_length)]
     # geom_pmf_prob = stats.geom.pmf(deletion_size / motif_length, p_step)
@@ -154,14 +253,15 @@ def stutter_insertion_add_mis_score(
     # motif_length,
 ):
     insertion_size = len(reads_str_block) - len(hap)
+    geometry = _alignment_geometry('insertion', hap, reads_str_block)
     # if CONSIDER_INS_BASEQ and insertion_size > len(hap):
     #     sequencing_error_likelihood_list = [IMPOSSIBLE_INS_RATE]
     #     total_sequencing_error_likelihood = IMPOSSIBLE_INS_RATE
     #     all_insertion_location = 1
     #     mis_score = 0
     # else:
-    hap = np.array(list(hap))
-    reads_str_block = np.array(list(reads_str_block))
+    hap = np.array(list(hap)) if geometry is None else geometry['hap']
+    reads_str_block = np.array(list(reads_str_block)) if geometry is None else geometry['read']
     reads_str_block_baseq_accuracy = np.array(
         reads_str_block_baseq_accuracy
     )
@@ -169,17 +269,17 @@ def stutter_insertion_add_mis_score(
     sequencing_error_likelihood_list = []
     alignment_list = []
     for insertion_location in np.arange(0, all_insertion_location):
-        reads_str_block_remove_insertion = np.delete(
-            reads_str_block,
-            np.arange(
-                insertion_location, insertion_location + insertion_size
-            ),
-        )
+        if geometry is None:
+            delete_indices = np.arange(insertion_location, insertion_location + insertion_size)
+            reads_str_block_remove_insertion = np.delete(reads_str_block, delete_indices)
+            reads_str_block_remove_insertion_alignment = reads_str_block_remove_insertion == hap
+        else:
+            reads_str_block_remove_insertion_alignment, cached_left, cached_right, delete_indices = (
+                geometry['positions'][insertion_location]
+            )
         reads_str_block_remove_insertion_baseq_accuracy = np.delete(
             reads_str_block_baseq_accuracy,
-            np.arange(
-                insertion_location, insertion_location + insertion_size
-            ),
+            delete_indices,
         )
         insertion_from_reads_seq = reads_str_block[
             insertion_location : insertion_location + insertion_size
@@ -189,24 +289,10 @@ def stutter_insertion_add_mis_score(
                 insertion_location : insertion_location + insertion_size
             ]
         )
-        reads_str_block_remove_insertion_alignment = (
-            reads_str_block_remove_insertion == hap
-        )
         alignment_list.append(reads_str_block_remove_insertion_alignment)
-        reads_str_block_remove_insertion_sequencing_error_likelihood = np.sum(
-            np.log(
-                np.array(
-                    list(
-                        map(
-                            lambda x, y: (1 - float(y)) / 3
-                            if int(x) == 0
-                            else float(y),
-                            reads_str_block_remove_insertion_alignment,
-                            reads_str_block_remove_insertion_baseq_accuracy,
-                        )
-                    )
-                )
-            )
+        reads_str_block_remove_insertion_sequencing_error_likelihood = _alignment_log_probability(
+            reads_str_block_remove_insertion_alignment,
+            reads_str_block_remove_insertion_baseq_accuracy,
         )
         # if insertion_location >(len(hap)-1) or (insertion_location+insertion_size) >(len(hap)):
         #     all_insertion_location-=1
@@ -222,23 +308,10 @@ def stutter_insertion_add_mis_score(
                         + insertion_size
                     ]
                     insertion_alignment = (
-                        insertion_from_reads_seq
-                        == insertion_from_hap_right_seq
-                    )
-                    insertion_sequencing_error_likelihood = np.sum(
-                        np.log(
-                            np.array(
-                                list(
-                                    map(
-                                        lambda x, y: (1 - float(y)) / 3
-                                        if int(x) == 0
-                                        else float(y),
-                                        insertion_alignment,
-                                        insertion_from_reads_baseq_accuracy,
-                                    )
-                                )
-                            )
-                        )
+                        insertion_from_reads_seq == insertion_from_hap_right_seq
+                    ) if geometry is None else cached_right
+                    insertion_sequencing_error_likelihood = _alignment_log_probability(
+                        insertion_alignment, insertion_from_reads_baseq_accuracy
                     )
                 elif (
                     insertion_location >= insertion_size
@@ -254,40 +327,15 @@ def stutter_insertion_add_mis_score(
                     ]
                     insertion_alignment_left = (
                         insertion_from_reads_seq == insertion_from_hap_left_seq
-                    )
+                    ) if geometry is None else cached_left
                     insertion_alignment_right = (
-                        insertion_from_reads_seq
-                        == insertion_from_hap_right_seq
+                        insertion_from_reads_seq == insertion_from_hap_right_seq
+                    ) if geometry is None else cached_right
+                    insertion_left_sequencing_error_likelihood = _alignment_log_probability(
+                        insertion_alignment_left, insertion_from_reads_baseq_accuracy
                     )
-                    insertion_left_sequencing_error_likelihood = np.sum(
-                        np.log(
-                            np.array(
-                                list(
-                                    map(
-                                        lambda x, y: (1 - float(y)) / 3
-                                        if int(x) == 0
-                                        else float(y),
-                                        insertion_alignment_left,
-                                        insertion_from_reads_baseq_accuracy,
-                                    )
-                                )
-                            )
-                        )
-                    )
-                    insertion_right_sequencing_error_likelihood = np.sum(
-                        np.log(
-                            np.array(
-                                list(
-                                    map(
-                                        lambda x, y: (1 - float(y)) / 3
-                                        if int(x) == 0
-                                        else float(y),
-                                        insertion_alignment_right,
-                                        insertion_from_reads_baseq_accuracy,
-                                    )
-                                )
-                            )
-                        )
+                    insertion_right_sequencing_error_likelihood = _alignment_log_probability(
+                        insertion_alignment_right, insertion_from_reads_baseq_accuracy
                     )
                     insertion_sequencing_error_likelihood_list = [
                             insertion_left_sequencing_error_likelihood,
@@ -306,21 +354,9 @@ def stutter_insertion_add_mis_score(
                     ]
                     insertion_alignment = (
                         insertion_from_reads_seq == insertion_from_hap_left_seq
-                    )
-                    insertion_sequencing_error_likelihood = np.sum(
-                        np.log(
-                            np.array(
-                                list(
-                                    map(
-                                        lambda x, y: (1 - float(y)) / 3
-                                        if int(x) == 0
-                                        else float(y),
-                                        insertion_alignment,
-                                        insertion_from_reads_baseq_accuracy,
-                                    )
-                                )
-                            )
-                        )
+                    ) if geometry is None else cached_left
+                    insertion_sequencing_error_likelihood = _alignment_log_probability(
+                        insertion_alignment, insertion_from_reads_baseq_accuracy
                     )
             except:
                 all_insertion_location -= 1
@@ -339,10 +375,14 @@ def stutter_insertion_add_mis_score(
     max_alignment = alignment_list[max_alignment_index]
     mis_score = len(max_alignment) - np.sum(max_alignment)
     max_alignment_length = len(max_alignment)
-    total_sequencing_error_likelihood = logsumexp(
-        sequencing_error_likelihood_list
-    )
-    stutter_error_likelihood = log_stutter_model_dic.get(steps, log_stutter_model_dic[max(log_stutter_model_dic.keys())])
+    if not MAX_LIK_ALIGNMENT:
+        total_sequencing_error_likelihood = logsumexp(
+            sequencing_error_likelihood_list
+        )
+    if steps in log_stutter_model_dic:
+        stutter_error_likelihood = log_stutter_model_dic[steps]
+    else:
+        stutter_error_likelihood = log_stutter_model_dic[max(log_stutter_model_dic.keys())]
     # if p_step == 1.0:
     #     # if p_step == 1.0 and (insertion_size / motif_length) > 1:
     #     #     # stutter_error_likelihood=np.log(1e-9)+np.log(insertion_rate)

@@ -1,4 +1,5 @@
 import logging
+import atexit
 import pysam
 import config_params
 import myutils
@@ -65,6 +66,32 @@ SHORT_FLANKING_BPS_CUTOFF = 5
 BED_MAPPABILITY = True
 GIAB = False
 GIAB_STUTTER = False
+
+_FEATURE_RESOURCE_PID = os.getpid()
+_FEATURE_RESOURCES = {}
+
+
+def _close_feature_resources():
+    resources = list(_FEATURE_RESOURCES.values())
+    _FEATURE_RESOURCES.clear()
+    for resource in resources:
+        close = getattr(resource, "close", None)
+        if close is not None:
+            close()
+
+
+def _feature_resource(key, factory):
+    global _FEATURE_RESOURCE_PID
+    pid = os.getpid()
+    if pid != _FEATURE_RESOURCE_PID:
+        _close_feature_resources()
+        _FEATURE_RESOURCE_PID = pid
+    if key not in _FEATURE_RESOURCES:
+        _FEATURE_RESOURCES[key] = factory()
+    return _FEATURE_RESOURCES[key]
+
+
+atexit.register(_close_feature_resources)
 # class SampleLociFeatures:
 #     def __init__(self, sample_locus_params,pysam_bed_row):
 #         self.pysam_bed_row = pysam_bed_row
@@ -4075,6 +4102,7 @@ def get_average_mappability_score(mappability_score_array):
 
 
 def main_per_locus_feature_extract(parse_params, pysam_bed_row):
+    hap_alignment.reset_feature_alignment_cache()
     pysam_bed_row_list = pysam_bed_row.split("\t")
     if len(pysam_bed_row_list) == len(HARD_FILTER_COLUMNS):
         pysam_bed_row_dict = dict(zip(HARD_FILTER_COLUMNS, pysam_bed_row_list))
@@ -4082,7 +4110,9 @@ def main_per_locus_feature_extract(parse_params, pysam_bed_row):
         pysam_bed_row_dict = {}
     pysam_bed_row_string = ",".join(pysam_bed_row_list)
     fasta_file = parse_params["fasta_file"]
-    pysam_fasta = pysam.FastaFile(fasta_file)
+    pysam_fasta = _feature_resource(
+        ("fasta", fasta_file), lambda: pysam.FastaFile(fasta_file)
+    )
     bam_name = parse_params["bam_name"]
     add_chr_character = parse_params["add_chr_character"]
     remove_chr_character = parse_params["remove_chr_character"]
@@ -4104,10 +4134,13 @@ def main_per_locus_feature_extract(parse_params, pysam_bed_row):
         str_used_mean_depth_dict[bname] = str_used_mean_depth[idx]
     for bam in bam_files:
         if "bam" in bam:
-            bamfile = pysam.AlignmentFile(bam, "rb")
+            bamfile = _feature_resource(
+                ("bam", bam), lambda: pysam.AlignmentFile(bam, "rb")
+            )
         else:
-            bamfile = pysam.AlignmentFile(
-                bam, "rc", reference_filename=fasta_file
+            bamfile = _feature_resource(
+                ("cram", bam, fasta_file),
+                lambda: pysam.AlignmentFile(bam, "rc", reference_filename=fasta_file),
             )
         pysam_bam.append(bamfile)
     sex = parse_params["sex"]
@@ -4115,7 +4148,9 @@ def main_per_locus_feature_extract(parse_params, pysam_bed_row):
     mappability_file = parse_params["mappability_file"]
     # HACK: mappability k24 and k100 are tried in the same time
     if BED_MAPPABILITY:
-        py_mappability = pysam.TabixFile(mappability_file)
+        py_mappability = _feature_resource(
+            ("tabix", mappability_file), lambda: pysam.TabixFile(mappability_file)
+        )
     else:
         mappability_prefix = "/".join(mappability_file.split("/")[:-1])
         mappability_k24_file = mappability_prefix + "/k24.umap.wg.bw"
@@ -4124,13 +4159,18 @@ def main_per_locus_feature_extract(parse_params, pysam_bed_row):
         py_bw_k100 = pyBigWig.open(mappability_k100_file)
     results_vcf_file = parse_params["results_vcf_file"]
     output_features_file = parse_params["output_features_file"]
-    pysam_vcf = pysam.VariantFile(results_vcf_file)
+    pysam_vcf = _feature_resource(
+        ("vcf", results_vcf_file), lambda: pysam.VariantFile(results_vcf_file)
+    )
     if GIAB_STUTTER:
-        stutter_errors_bed = pd.read_csv(
-            stutter_file, sep=",", header=0, index_col=0
+        stutter_errors_bed = _feature_resource(
+            ("stutter_csv", stutter_file),
+            lambda: pd.read_csv(stutter_file, sep=",", header=0, index_col=0),
         )
     else:
-        stutter_errors_bed = pysam.TabixFile(stutter_file)
+        stutter_errors_bed = _feature_resource(
+            ("tabix", stutter_file), lambda: pysam.TabixFile(stutter_file)
+        )
     fail_file = parse_params["fail_file"]
     log_level = getattr(logging, parse_params["loglevel"].upper(), None)
     logfile = parse_params["log_file"]
