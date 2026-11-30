@@ -19,8 +19,23 @@ CASE_MUTATION = PAIR_PARAMS["CASE_MUTATION"]
 STRICT_MODE = PAIR_PARAMS["STRICT_MODE"]
 
 
+def _pair_rows(frame, function, columns):
+    names = tuple(frame.columns)
+    values = [function(dict(zip(names, row)))
+              for row in frame.itertuples(index=False, name=None)]
+    return pd.DataFrame.from_records(values, index=frame.index, columns=columns)
+
+
 def transform_mosaic_gt(s):
-    return s.str.split("_").apply(set)
+    try:
+        values = s.unique()
+    except TypeError:
+        return s.str.split("_").apply(set)
+    if not all(isinstance(value, str) for value in values):
+        return s.str.split("_").apply(set)
+    templates = {value: set(value.split("_")) for value in values}
+    # Each row receives its own mutable set, matching the original API.
+    return s.map(lambda value: templates[value].copy())
 
 
 def get_reference_chr_pos_ref_alt(
@@ -270,15 +285,7 @@ def get_vcf_infors(row, vcf_in, case_sample_name, normal_sample_name):
 
             # If either sample is missing, return missing data
             if case_sample_var is None or normal_sample_var is None:
-                return pd.Series(
-                    {
-                        "all_alleles": ".",
-                        "case_used_all_alleles_dp": ".",
-                        "case_allele_length_dp": ".",
-                        "normal_used_all_alleles_dp": ".",
-                        "normal_allele_length_dp": ".",
-                    }
-                )
+                return (".", ".", ".", ".", ".",)
 
             # Get allele depths and lengths for both case and normal samples
             (
@@ -291,26 +298,10 @@ def get_vcf_infors(row, vcf_in, case_sample_name, normal_sample_name):
             ) = get_sample_allele_dp(all_alleles, normal_sample_var)
 
             # Return results as a pandas Series
-            return pd.Series(
-                {
-                    "all_alleles": all_alleles,
-                    "case_used_all_alleles_dp": case_used_all_alleles_dp,
-                    "case_allele_length_dp": case_allele_length_dp,
-                    "normal_used_all_alleles_dp": normal_used_all_alleles_dp,
-                    "normal_allele_length_dp": normal_allele_length_dp,
-                }
-            )
+            return (all_alleles, case_used_all_alleles_dp, case_allele_length_dp, normal_used_all_alleles_dp, normal_allele_length_dp,)
 
     # If no matching VCF record is found, return missing data
-    return pd.Series(
-        {
-            "all_alleles": ".",
-            "case_used_all_alleles_dp": ".",
-            "case_allele_length_dp": ".",
-            "normal_used_all_alleles_dp": ".",
-            "normal_allele_length_dp": ".",
-        }
-    )
+    return (".", ".", ".", ".", ".",)
 
 
 def get_dp_according_aad(AAD):
@@ -514,13 +505,13 @@ def case_pair_mosaic_calling(row, pysam_fasta):
     normal_dp_dict = get_allele_dp_dict(normal_used_all_alleles_dp)
     case_dp_dict = get_allele_dp_dict(case_used_all_alleles_dp)
     if case_mosaic == "._._._.":
-        return get_pair_return_value("case_uncallable_mosaic")
+        return tuple(get_pair_return_value("case_uncallable_mosaic"))
     if normal_GI == ".":
-        return get_pair_return_value("normal_uncallable_germline")
+        return tuple(get_pair_return_value("normal_uncallable_germline"))
     if normal_dp == "NoInforsAvailable" or case_dp == "NoInforsAvailable":
-        return get_pair_return_value("NoAlleleInformationAvailable")
+        return tuple(get_pair_return_value("NoAlleleInformationAvailable"))
     if (normal_dp < NORMAL_DP_CUTOFF) or (case_dp < CASE_DP_CUTOFF):
-        return get_pair_return_value("NoEnoughDPForSamples")
+        return tuple(get_pair_return_value("NoEnoughDPForSamples"))
     # Mutation detection
     diff_allele_norm_GI_num = int(row["case_minus_normal"])
     diff_allele_norm_recurrent_num = int(row["case_minus_normal_mosaic"])
@@ -674,42 +665,7 @@ def case_pair_mosaic_calling(row, pysam_fasta):
         diff_allele_norm_recurrent_num,
     )
 
-    return pd.Series(
-        {
-            "status_pair": "Callable",
-            "filter1_pair": filter1,
-            "filter2_pair": filter2,
-            "filter3_pair": filter3,
-            "filter4_pair": filter4,
-            "normal_dp_pair": normal_dp,
-            "case_dp_pair": case_dp,
-            "germ_allele_pair": germ_allele,
-            "source_allele_pair": source_allele,
-            "mutation_allele_pair": mutation_allele,
-            "case_muttype_pair": case_muttype,
-            "mut_source_seq_pair": mut_source_seq,
-            "mut_target_seq_pair": mut_target_seq,
-            "mut_source_seq_pos_tuple_0_based_leftrightclose_pair": mut_source_seq_pos_tuple_0_based_leftrightclose,
-            "mut_target_seq_pos_tuple_0_based_leftrightclose_pair": mut_target_seq_pos_tuple_0_based_leftrightclose,
-            "reference_start_index_0_based_include_pair": reference_start_index_0_based_include,
-            "reference_end_index_0_based_include_pair": reference_end_index_0_based_include,
-            "reference_start_coordinate_1_based_include_pair": reference_start_coordinate_1_based_include,
-            "reference_end_coordinate_1_based_include_pair": reference_end_coordinate_1_based_include,
-            "mutated_reference_seq_pair": mutated_reference_seq,
-            "relative_to_reference_germ_seq_pair": relative_to_reference_germ_seq,
-            "relative_to_reference_source_seq_pair": relative_to_reference_source_seq,
-            "relative_to_reference_mut_seq_pair": relative_to_reference_mut_seq,
-            "alleles_mut_type_pair": alleles_mut_type,
-            "mutation_site_type_pair": mutation_site_type,
-            "mutation_location_type_pair": mutation_location_type,
-            "germ_allele_seq_pair": all_allele_seq[int(germ_allele)],
-            "source_allele_seq_pair": all_allele_seq[int(source_allele)],
-            "mutation_allele_seq_pair": all_allele_seq[int(mutation_allele)],
-            "obs_mut_vaf_new_case_pair": obs_mut_vaf_new_case,
-            "obs_mut_vaf_new_normal_pair": obs_mut_vaf_new_normal,
-            "pvalue_pair": pvalue,
-        }
-    )
+    return ("Callable", filter1, filter2, filter3, filter4, normal_dp, case_dp, germ_allele, source_allele, mutation_allele, case_muttype, mut_source_seq, mut_target_seq, mut_source_seq_pos_tuple_0_based_leftrightclose, mut_target_seq_pos_tuple_0_based_leftrightclose, reference_start_index_0_based_include, reference_end_index_0_based_include, reference_start_coordinate_1_based_include, reference_end_coordinate_1_based_include, mutated_reference_seq, relative_to_reference_germ_seq, relative_to_reference_source_seq, relative_to_reference_mut_seq, alleles_mut_type, mutation_site_type, mutation_location_type, all_allele_seq[int(germ_allele)], all_allele_seq[int(source_allele)], all_allele_seq[int(mutation_allele)], obs_mut_vaf_new_case, obs_mut_vaf_new_normal, pvalue,)
 
 
 def mutation_decision(
@@ -794,9 +750,7 @@ def mutation_decision(
             decision = filter_pair
     else:
         decision = status_pair
-    return pd.Series({
-        "paired_mode_prediction": decision
-    })
+    return (decision,)
 
 
 if __name__ == "__main__":
@@ -861,18 +815,25 @@ if __name__ == "__main__":
         bulkpre["chrom"] = bulkpre["chrom"].astype(str)
     vcf_in = pysam.VariantFile(vcf_file)
     pysam_fasta = pysam.FastaFile(reference_fasta)
-    recurrent_gt = pd.read_csv(recurrent_file,
-                               sep="\t",
-                               header=None,
-                               index_col=None)
-    recurrent_gt.columns = ["chr", "start", "end", "motif_length", "period",
-                            "str_id", "motif"] + sample_name_list + ["uncallable_num", "uncallable_frac"]
-    pop_gi = pd.read_csv(pop_gi_file, sep="\t", header=None, index_col=None)
-    pop_gi.columns = ["chr", "start", "end", "motif_length",
-                      "period", "str_id", "motif"] + sample_name_list
+    panel_columns = ["chr", "start", "end", "motif_length", "period",
+                     "str_id", "motif"] + sample_name_list
+    needed_columns = list(dict.fromkeys(["str_id", normal_name, case_name]))
+    recurrent_gt = pd.read_csv(
+        recurrent_file, sep="\t", header=None, index_col=None,
+        names=panel_columns + ["uncallable_num", "uncallable_frac"],
+        usecols=needed_columns,
+    )
+    pop_gi = pd.read_csv(
+        pop_gi_file, sep="\t", header=None, index_col=None,
+        names=panel_columns, usecols=needed_columns,
+    )
     recurrent_gt.index = recurrent_gt["str_id"]
     pop_gi.index = pop_gi["str_id"]
-
+    recurrent_gt = recurrent_gt[~recurrent_gt.index.duplicated(keep="first")]
+    pop_gi = pop_gi[~pop_gi.index.duplicated(keep="first")]
+    # Only loci present in this case's prediction can reach paired output.
+    wanted_str_ids = set(bulkpre.loc[bulkpre["sample_name"] == case_name, "str_id.1"])
+    pop_gi = pop_gi[pop_gi.index.isin(wanted_str_ids)]
     germline_filter_per_sample = pd.DataFrame(
         index=pop_gi.index,
         columns=["Normal_GI", "Case_GI", "Normal_Mosaic", "Case_Moasic", "case_minus_normal",
@@ -921,7 +882,7 @@ if __name__ == "__main__":
         pass
     else:
         bulkpre_case[['all_alleles', 'case_used_all_alleles_dp', 'case_allele_length_dp', 'normal_used_all_alleles_dp',
-                      'normal_allele_length_dp']] = bulkpre_case.apply(lambda row: get_vcf_infors(row, vcf_in, case_name, normal_name), axis=1)
+                      'normal_allele_length_dp']] = _pair_rows(bulkpre_case, lambda row: get_vcf_infors(row, vcf_in, case_name, normal_name), ['all_alleles', 'case_used_all_alleles_dp', 'case_allele_length_dp', 'normal_used_all_alleles_dp', 'normal_allele_length_dp'])
         bulkpre_case[['status_pair',
                       'filter1_pair',
                       'filter2_pair',
@@ -954,8 +915,7 @@ if __name__ == "__main__":
                       'obs_mut_vaf_new_case_pair',
                       'obs_mut_vaf_new_normal_pair',
                       'pvalue_pair'
-                      ]] = bulkpre_case.apply(
-            lambda row: case_pair_mosaic_calling(row, pysam_fasta), axis=1)
+                      ]] = _pair_rows(bulkpre_case, lambda row: case_pair_mosaic_calling(row, pysam_fasta), ['status_pair', 'filter1_pair', 'filter2_pair', 'filter3_pair', 'filter4_pair', 'normal_dp_pair', 'case_dp_pair', 'germ_allele_pair', 'source_allele_pair', 'mutation_allele_pair', 'case_muttype_pair', 'mut_source_seq_pair', 'mut_target_seq_pair', 'mut_source_seq_pos_tuple_0_based_leftrightclose_pair', 'mut_target_seq_pos_tuple_0_based_leftrightclose_pair', 'reference_start_index_0_based_include_pair', 'reference_end_index_0_based_include_pair', 'reference_start_coordinate_1_based_include_pair', 'reference_end_coordinate_1_based_include_pair', 'mutated_reference_seq_pair', 'relative_to_reference_germ_seq_pair', 'relative_to_reference_source_seq_pair', 'relative_to_reference_mut_seq_pair', 'alleles_mut_type_pair', 'mutation_site_type_pair', 'mutation_location_type_pair', 'germ_allele_seq_pair', 'source_allele_seq_pair', 'mutation_allele_seq_pair', 'obs_mut_vaf_new_case_pair', 'obs_mut_vaf_new_normal_pair', 'pvalue_pair'])
         bulkpre_case["popAF_mut_new"] = np.select(
         [
         bulkpre_case["mutation_allele_seq_pair"] == bulkpre_case["germ_seq"],
@@ -967,8 +927,7 @@ if __name__ == "__main__":
             bulkpre_case["external_source_popAF"],
             bulkpre_case["external_mosaic_popAF"],
         ], default=np.nan)
-        bulkpre_case[["paired_mode_prediction"]] = bulkpre_case.apply(
-            lambda row: mutation_decision(row), axis=1)
+        bulkpre_case[["paired_mode_prediction"]] = _pair_rows(bulkpre_case, lambda row: mutation_decision(row), ['paired_mode_prediction'])
         bulkpre_case = bulkpre_case[bulkpre_case["paired_mode_prediction"]
                                     == "Mosaic mutations"]
         bulkpre_case["mutation_id"] = bulkpre_case["chrom"] + "_" + bulkpre_case["reference_start_coordinate_1_based_include_pair"].astype(
