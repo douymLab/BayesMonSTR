@@ -3,9 +3,47 @@ REF_ALIGNMENT_BASED_FLANKING_JUDGE = False
 from Bio import Align
 import numpy as np
 import pdb
+import os
 
 SHRINK_ALLELE = False
 PADDING_BPS = 5  # 10 # revise_padding
+
+_PREDICTION_ALIGNMENT_CACHE = {}
+_PREDICTION_ALIGNMENT_PID = os.getpid()
+_PREDICTION_ALIGNMENT_STATS = dict(queries=0, hits=0, misses=0, bypasses=0, peak_entries=0)
+_PREDICTION_ALIGNMENT_MAX_ENTRIES = 64
+_PREDICTION_ALIGNMENT_MAX_CHARACTERS = 4096
+
+
+def reset_prediction_alignment_cache(reset_stats=False):
+    global _PREDICTION_ALIGNMENT_PID
+    _PREDICTION_ALIGNMENT_CACHE.clear()
+    _PREDICTION_ALIGNMENT_PID = os.getpid()
+    if reset_stats:
+        for name in _PREDICTION_ALIGNMENT_STATS:
+            _PREDICTION_ALIGNMENT_STATS[name] = 0
+
+
+def prediction_alignment_cache_stats():
+    return dict(_PREDICTION_ALIGNMENT_STATS, current_entries=len(_PREDICTION_ALIGNMENT_CACHE))
+
+
+def _best_indel_alignment(longer, shorter):
+    longer = np.array(list(longer))
+    shorter = np.array(list(shorter))
+    size = len(longer) - len(shorter)
+    length = len(shorter)
+    left = longer[:length] == shorter
+    right = longer[size:] == shorter
+    # Candidate p uses left[:p] and right[p:]; scores remain exact integers.
+    prefix = np.concatenate(([0], np.cumsum(left, dtype=np.int64)))
+    suffix = np.concatenate((np.cumsum(right[::-1], dtype=np.int64)[::-1], [0]))
+    scores = prefix + suffix
+    best = np.argmax(scores)
+    # The original loop retains Python int 0 when every candidate scores zero.
+    site = best if scores[best] > 0 else 0
+    alignment = np.delete(longer, np.arange(site, site + size)) == shorter
+    return site, alignment
 
 
 def no_stutter_str_alignment(hap, reads_str_block):
@@ -16,6 +54,8 @@ def no_stutter_str_alignment(hap, reads_str_block):
 
 
 def stutter_deletion(hap, reads_str_block):
+    if type(hap) is str and type(reads_str_block) is str and len(hap) > len(reads_str_block) > 0:
+        return _best_indel_alignment(hap, reads_str_block)
     deletion_size = len(hap) - len(reads_str_block)
     hap = np.array(list(hap))
     reads_str_block = np.array(list(reads_str_block))
@@ -56,6 +96,8 @@ def stutter_deletion(hap, reads_str_block):
 
 
 def stutter_insertion(hap, reads_str_block):
+    if type(hap) is str and type(reads_str_block) is str and len(reads_str_block) > len(hap) > 0:
+        return _best_indel_alignment(reads_str_block, hap)
     insertion_size = len(reads_str_block) - len(hap)
     hap = np.array(list(hap))
     reads_str_block = np.array(list(reads_str_block))
@@ -126,6 +168,31 @@ def STR_specific_alignment_only(seq1, seq2):
 
 
 def STR_specific_alignment(seq1, seq2, first_pad_base):
+    if os.getpid() != _PREDICTION_ALIGNMENT_PID:
+        reset_prediction_alignment_cache(reset_stats=True)
+    _PREDICTION_ALIGNMENT_STATS['queries'] += 1
+    if (not all(type(value) is str for value in (seq1, seq2, first_pad_base))
+            or len(seq1) + len(seq2) + len(first_pad_base) > _PREDICTION_ALIGNMENT_MAX_CHARACTERS):
+        _PREDICTION_ALIGNMENT_STATS['bypasses'] += 1
+        return _STR_specific_alignment_uncached(seq1, seq2, first_pad_base)
+    key = (seq1, seq2, first_pad_base)
+    cached = _PREDICTION_ALIGNMENT_CACHE.get(key)
+    if cached is None:
+        _PREDICTION_ALIGNMENT_STATS['misses'] += 1
+        result = _STR_specific_alignment_uncached(seq1, seq2, first_pad_base)
+        cached = (result[0], tuple(result[1]), tuple(result[2]), result[3], result[4])
+        if len(_PREDICTION_ALIGNMENT_CACHE) < _PREDICTION_ALIGNMENT_MAX_ENTRIES:
+            _PREDICTION_ALIGNMENT_CACHE[key] = cached
+            _PREDICTION_ALIGNMENT_STATS['peak_entries'] = max(
+                _PREDICTION_ALIGNMENT_STATS['peak_entries'], len(_PREDICTION_ALIGNMENT_CACHE)
+            )
+    else:
+        _PREDICTION_ALIGNMENT_STATS['hits'] += 1
+    # Never expose cached coordinate containers to callers that may mutate them.
+    return cached[0], list(cached[1]), list(cached[2]), cached[3], cached[4]
+
+
+def _STR_specific_alignment_uncached(seq1, seq2, first_pad_base):
     # HACK: TODO: when seq1 or seq2 is "", may produce errors: TypeError: 'bool' object is not iterable # TODO TO DEBUG
     # This function is to align two sequences based on the STR specific alignment
     if len(seq1) == len(seq2):

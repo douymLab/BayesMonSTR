@@ -12,6 +12,7 @@ import myutils
 import adjust_vcf
 import config_params
 import final_hard_filter_config_params
+from collections import Counter
 
 parser = argparse.ArgumentParser(description="BulkMonSTR prediction")
 
@@ -60,6 +61,8 @@ parser.add_argument(
 )
 
 
+HG008 = True  # Match Mosaic HG008-compatible -hnf thresholds.
+
 # 解析参数
 args = parser.parse_args()
 mis_or_indel = args.label
@@ -68,6 +71,7 @@ output_file = args.output_file
 mismatch_model = args.model_mis
 indel_model = args.model_indel
 reference_fasta = args.reference_fasta
+pysam_fasta = pysam.FastaFile(reference_fasta)
 mode = args.mode
 het_no_filter = args.het_no_filter
 save_sort_features = args.save_sort_features
@@ -78,9 +82,14 @@ PADDING_BPS = ALLELE_EXTRACT["PADDING_BPS"]  # 5 # 10 # revise_padding
 ALLOW_NUMPY_MIN_VALUE = np.finfo(float).tiny  # 1e-300
 
 if het_no_filter:
-    FINAL_CUTOFF_PARAMS = (
-        final_hard_filter_config_params.FINAL_HARD_FILTER_CONFIG_PARAMS_COMPATIBLE_CLONAL_HET
-    )
+    if HG008:  # HACK: need change to False when used in other samples
+        FINAL_CUTOFF_PARAMS = (
+            final_hard_filter_config_params.FINAL_HARD_FILTER_CONFIG_PARAMS_COMPATIBLE_CLONAL_HET_HG008
+        )
+    else:
+        FINAL_CUTOFF_PARAMS = (
+            final_hard_filter_config_params.FINAL_HARD_FILTER_CONFIG_PARAMS_COMPATIBLE_CLONAL_HET
+        )
 else:
     FINAL_CUTOFF_PARAMS = (
         final_hard_filter_config_params.FINAL_HARD_FILTER_CONFIG_PARAMS
@@ -212,6 +221,7 @@ MISMATCHES_NUM_PER_BP_PER_READ_MAX = FINAL_CUTOFF_PARAMS[
     "MISMATCHES_NUM_PER_BP_PER_READ_MAX"
 ]
 PER_ALLELE_MIN_DP = FINAL_CUTOFF_PARAMS["PER_ALLELE_MIN_DP"]
+MAX_BASE_DIFF = FINAL_CUTOFF_PARAMS["MAX_BASE_DIFF"]
 NORM1_AS_HET = True  # change NORM1 as Het in homhet or hethet, hethet 概率最大值为 NORM1, homhet 假如 GT Het 则 概率最大值为 NORM1，否则 概率最小值为 NORM1，GermlineHet 时,赋值 NORM1 0.5 NORM2 0 Mosaic 0.5 Second 设置为多少设置为不变目前?
 # Test in features distribution
 MISMATCH_CATE = ["SNV", "noncontinuous_MNV", "continuous_MNV"]
@@ -728,6 +738,29 @@ GIAB_fp["mut_error_number"] = (
 )
 
 
+# Build the same result columns without constructing a Series for every row.
+def _prediction_rows(frame, function, columns):
+    names = tuple(frame.columns)
+    values = [function(dict(zip(names, row)))
+              for row in frame.itertuples(index=False, name=None)]
+    return pd.DataFrame.from_records(values, index=frame.index, columns=columns)
+
+
+def _prediction_labels(model, features, probabilities):
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.pipeline import Pipeline
+
+    if type(model) is Pipeline:
+        classifier = model.steps[-1][1]
+    else:
+        classifier = model
+    if (type(model) in (Pipeline, RandomForestClassifier)
+            and type(classifier) is RandomForestClassifier
+            and classifier.n_outputs_ == 1):
+        return classifier.classes_.take(np.argmax(probabilities, axis=1), axis=0)
+    return model.predict(features)
+
+
 # ========== Step 4: Fisher 精确检验 ==========
 def fisher_test(row):
     if np.any(
@@ -740,12 +773,7 @@ def fisher_test(row):
             ]
         )
     ):
-        return pd.Series(
-            {
-                "exact_match_odds_ratio_renew": np.nan,
-                "exact_match_p_value_renew": np.nan,
-            }
-        )
+        return np.nan, np.nan
     table = [
         [
             row["germ_read_number"] - row["germ_error_number"],
@@ -757,15 +785,13 @@ def fisher_test(row):
         ],
     ]
     odds_ratio, p_value = stats.fisher_exact(table)
-    return pd.Series(
-        {
-            "exact_match_odds_ratio_renew": odds_ratio,
-            "exact_match_p_value_renew": p_value,
-        }
-    )
+    return odds_ratio, p_value
 
 
-GIAB_fp = GIAB_fp.join(GIAB_fp.apply(fisher_test, axis=1))
+GIAB_fp = GIAB_fp.join(_prediction_rows(
+    GIAB_fp, fisher_test,
+    ["exact_match_odds_ratio_renew", "exact_match_p_value_renew"],
+))
 
 
 if het_no_filter:
@@ -850,12 +876,12 @@ def get_noise_fraction(row):
     mosaic_dp = dp * row["genotyping_mle_mosaic_allele_vaf_single_locus"]
     diff = row["genotyping_mle_mosaic_allele_vaf_single_locus"] - max_noise
     pval = stats.binom_test(mosaic_dp, dp, max_noise, alternative="greater")
-    return pd.Series(
-        {"mut_noise_diff_frac": diff, "binomial_noise_p_value": pval}
-    )
+    return diff, pval
 
 
-GIAB_fp = GIAB_fp.join(GIAB_fp.apply(get_noise_fraction, axis=1))
+GIAB_fp = GIAB_fp.join(_prediction_rows(
+    GIAB_fp, get_noise_fraction, ["mut_noise_diff_frac", "binomial_noise_p_value"],
+))
 
 GIAB_fp["sample_median_dp"] = (
     GIAB_fp["str_padding_unfiltered_raw_depth"]
@@ -1914,8 +1940,153 @@ mis_model_features_order = [
 #     return final_mosaic_merge_df
 
 
+def base_composition(seq: str) -> dict:
+    """
+    Compute the proportion of A, T, C, G in a DNA sequence.
+
+    Args:
+        seq: DNA sequence string (case-insensitive)
+
+    Returns:
+        A dict with keys 'A', 'T', 'C', 'G', where each value is that
+        base's fraction of the total sequence length (0~1).
+        If the sequence contains non-ATCG characters (e.g. 'N'), they
+        are excluded from the four base counts but reported separately
+        under the 'other' key so nothing is silently dropped.
+    """
+    seq = seq.upper()
+    total = len(seq)
+    if total == 0:
+        return {'A': 0.0, 'T': 0.0, 'C': 0.0, 'G': 0.0}
+
+    counts = Counter(seq)
+    result = {base: counts.get(base, 0) / total for base in 'ATCG'}
+
+    other = total - sum(counts.get(base, 0) for base in 'ATCG')
+    if other > 0:
+        result['other'] = other / total
+
+    return result
+
+def is_tandem_repeat(seq: str, max_motif_len: int = 6):
+    """
+    Check whether `seq` is a tandem repeat of a motif of length 1-6 bp.
+
+    The function tries motif lengths from 1 up to `max_motif_len`, using the
+    first k characters of `seq` as the candidate motif, then checks whether
+    repeating that motif (with a possibly partial final copy) reconstructs
+    the whole string exactly. The smallest valid motif length is returned
+    first (e.g. "ATATAT" is reported as motif "AT", not motif "ATAT").
+
+    Args:
+        seq: input DNA string
+        max_motif_len: largest motif length to try (default 6, as in
+            standard STR definitions)
+
+    Returns:
+        dict with:
+            is_tandem_repeat: bool
+            motif: the repeat unit found (None if no match)
+            motif_length: length of that motif (None if no match)
+            full_copies: number of complete motif copies
+            remainder_bp: length of the trailing partial copy (0 if none)
+            copies: full_copies + fractional copy, e.g. 4.5
+    """
+    n = len(seq)
+    if n == 0:
+        return {'is_tandem_repeat': False, 'motif': None, 'motif_length': None}
+
+    for k in range(1, max_motif_len + 1):
+        if k > n:
+            break  # motif can't be longer than the sequence itself
+
+        motif = seq[:k]
+        full_copies, remainder = divmod(n, k)
+        candidate = motif * full_copies + motif[:remainder]
+
+        if candidate == seq:
+            return {
+                'is_tandem_repeat': True,
+                'motif': motif,
+                'motif_length': k,
+                'full_copies': full_copies,
+                'remainder_bp': remainder,
+                'copies': round(n / k, 2),
+            }
+
+    return {'is_tandem_repeat': False, 'motif': None, 'motif_length': None}
+
+def get_reference_left_and_right_flanking_ten_bp_per_row(row, pysam_fasta, flank_len: int = 10):
+    """
+    Fetch the reference sequence immediately flanking an STR locus.
+
+    Assumes row["STRSTART"] / row["STREND"] are 0-based, half-open
+    coordinates (BED-style): STRSTART is the first base of the repeat,
+    STREND is one past the last base of the repeat.
+
+    Args:
+        row: a row (e.g. from a pandas DataFrame) with 'chrom', 'STRSTART', 'STREND'
+        pysam_fasta: an open pysam.FastaFile
+        flank_len: number of flanking bp to fetch on each side (default 10)
+
+    Returns:
+        (left_flanking_seq, right_flanking_seq)
+    """
+    chrom = str(row["chrom"])
+    str_start = int(row["STRSTART"])
+    str_end = int(row["STREND"])
+
+    # clamp to 0 in case the STR is within flank_len bp of the chromosome start
+    left_start = max(0, str_start - flank_len)
+    left_flanking = pysam_fasta.fetch(chrom, left_start, str_start)
+
+    right_flanking = pysam_fasta.fetch(chrom, str_end, str_end + flank_len)
+
+    return left_flanking, right_flanking
+
+def check_flank_low_complexity(left_flanking_ten, right_flanking_ten, base_ratio_threshold=0.8):
+    """
+    Flag a flanking sequence as "low complexity" if either:
+      - any single base (A/T/C/G) makes up >= base_ratio_threshold of it, or
+      - it is itself a tandem repeat of a 1-6 bp motif.
+
+    This is checked independently for the left and right flanks.
+
+    Args:
+        left_flanking_ten: left flanking sequence (e.g. from
+            get_reference_left_and_right_flanking_ten_bp_per_row)
+        right_flanking_ten: right flanking sequence
+        base_ratio_threshold: single-base dominance cutoff (default 0.8)
+
+    Returns:
+        (left_is_low_complexity: bool, right_is_low_complexity: bool)
+    """
+    left_base_composition = base_composition(left_flanking_ten)
+    right_base_composition = base_composition(right_flanking_ten)
+    left_tandem_judge = is_tandem_repeat(left_flanking_ten)["is_tandem_repeat"]
+    right_tandem_judge = is_tandem_repeat(right_flanking_ten)["is_tandem_repeat"]
+
+    # only look at A/T/C/G ratios (ignore the 'other' key if present)
+    left_max_base_ratio = max(left_base_composition.get(b, 0) for b in "ATCG")
+    right_max_base_ratio = max(right_base_composition.get(b, 0) for b in "ATCG")
+
+    left_is_low_complexity = (left_max_base_ratio >= base_ratio_threshold) or left_tandem_judge
+    right_is_low_complexity = (right_max_base_ratio >= base_ratio_threshold) or right_tandem_judge
+
+    return left_is_low_complexity, right_is_low_complexity
+
+
 def get_reference_chr_pos_ref_alt_per_row(row, pysam_fasta):
-    if PADDING_BPS > 0:
+    adjust_vcf.reset_prediction_alignment_cache()
+    reference_start = row["STRSTART"] - (PADDING_BPS if PADDING_BPS > 0 else 0)
+    reference_end = row["STREND"] + (PADDING_BPS if PADDING_BPS > 0 else 0)
+    if 1 <= reference_start <= reference_end:
+        combined_reference = pysam_fasta.fetch(
+            str(row["chrom"]), reference_start - 1, reference_end,
+        )
+        refseq_left_padding_1bp = combined_reference[:1]
+        reference_seq = combined_reference[1:]
+    elif PADDING_BPS > 0:
         refseq_left_padding_1bp = pysam_fasta.fetch(
             str(row["chrom"]),
             row["STRSTART"] - 1 - PADDING_BPS,
@@ -2290,9 +2461,13 @@ def hard_filter_mode(row):
         mut_mean_baseq = row["mut_mean_baseq"]
         mut_fraction_baseq_more_cutoff = row["mut_fraction_baseq_more_cutoff"]
     else:
-        mut_mean_baseq = 30
+        mut_mean_baseq = 40
         mut_fraction_baseq_more_cutoff = 1
     mutant_strand_frac = row["mut_strand_fraction"]
+    left_flanking_baseq_mean = row["left_flanking_baseq_mean"]
+    right_flanking_baseq_mean = row["right_flanking_baseq_mean"]
+    left_flanking_ten, right_flanking_ten = get_reference_left_and_right_flanking_ten_bp_per_row(row, pysam_fasta)
+    left_flanking_low_complex, right_flanking_low_complex = check_flank_low_complexity(left_flanking_ten, right_flanking_ten)
     hard_filter_decision_list = []
     if obs_vaf < 0.01 or mosaic_fraction < 0.02:
         hard_filter_details = hard_filter_details + "AF<0.01;"
@@ -2419,6 +2594,20 @@ def hard_filter_mode(row):
         hard_filter_category.append("FlankingMis")
         if POST_HOMOPOLYMER_MISMATCH:
             hard_filter_decision_list.append("FlankingSequencingErrors")
+    if alleles_mut_type in MISMATCH_CATE:
+        if ((left_flanking_baseq_mean - mut_mean_baseq) > (MAX_BASE_DIFF+10)) or ((right_flanking_baseq_mean - mut_mean_baseq) > (MAX_BASE_DIFF+10)):
+            hard_filter_details = hard_filter_details + "LowMisBaseQ;"
+            hard_filter_category.append("LowMisBaseQ")
+            hard_filter_decision_list.append("MisSequencingErrors")
+        elif ((left_flanking_baseq_mean - mut_mean_baseq) > MAX_BASE_DIFF) or ((right_flanking_baseq_mean - mut_mean_baseq) > MAX_BASE_DIFF):
+            if mutant_strand_frac > STRAND_FRAC_MAX:
+                hard_filter_details = hard_filter_details + "LowMisBaseQandStrandBias;"
+                hard_filter_category.append("LowMisBaseQandStrandBias")
+                hard_filter_decision_list.append("MisSequencingErrors")
+            if unknown_hap_read_fraction >= obs_vaf:
+                hard_filter_details = hard_filter_details + "LowMisBaseQandMuchUnknownHapReads;"
+                hard_filter_category.append("LowMisBaseQandMuchUnknownHapReads")
+                hard_filter_decision_list.append("MisSequencingErrors")
     if ONLY_HOMHET:
         if muttype == "hethet":
             hard_filter_details = hard_filter_details + "hethet;"
@@ -2621,6 +2810,17 @@ def hard_filter_mode(row):
                 )
                 hard_filter_category.append("BiasReadDistribution")
                 hard_filter_decision_list.append("MappingErrors")
+            elif (
+                ((left_flanking_bps_num_mut_feature_mean_germ_source
+                < (FLANKING_BPS_MEAN_MIN+2)) and left_flanking_low_complex)
+                or ((right_flanking_bps_num_mut_feature_mean_germ_source
+                < (FLANKING_BPS_MEAN_MIN+2)) and right_flanking_low_complex)
+            ):
+                hard_filter_details = (
+                    hard_filter_details + "bias_read_distribution;"
+                )
+                hard_filter_category.append("BiasReadDistribution")
+                hard_filter_decision_list.append("MappingErrors")
             if mut_mapQ_mean_germ_source < MAQ_MEAN_MIN:
                 hard_filter_details = (
                     hard_filter_details + f"MeanMapQ<{MAQ_MEAN_MIN};"
@@ -2721,7 +2921,7 @@ def hard_filter_mode(row):
         abs(mutation_period) > MUTATION_PERIOD_MAX
     ):
         pass
-        # HACK: Keep big indel 
+        # HACK: Keep big indel
         # hard_filter_details = (
         #     hard_filter_details
         #     + f"(mutation_size>{MUTATION_SIZE_MAX})|(mutation_period>{MUTATION_PERIOD_MAX});"
@@ -2756,6 +2956,17 @@ def hard_filter_mode(row):
         > FLANKING_BPS_LESS_FIVE_FRACTION_MAX
     ):
         hard_filter_details = hard_filter_details + "bias_read_distribution;"
+        hard_filter_category.append("BiasReadDistribution")
+        hard_filter_decision_list.append("MappingErrors")
+    elif (
+        ((left_flanking_bps_num_mut_feature_mean
+        < (FLANKING_BPS_MEAN_MIN+2)) and left_flanking_low_complex)
+        or ((right_flanking_bps_num_mut_feature_mean
+        < (FLANKING_BPS_MEAN_MIN+2)) and right_flanking_low_complex)
+    ):
+        hard_filter_details = (
+            hard_filter_details + "bias_read_distribution;"
+        )
         hard_filter_category.append("BiasReadDistribution")
         hard_filter_decision_list.append("MappingErrors")
     obs_hap_num = row["obs_hap_state"]
@@ -2843,14 +3054,9 @@ def hard_filter_mode(row):
     if len(set(hard_filter_decision_list)) == 0:
         hard_filter_decision_list.append("Mosaic mutations")
     hard_filter_decision = ";".join(list(set(hard_filter_decision_list)))
-    return pd.Series(
-        {
-            "obs_vaf_correction": obs_vaf,
-            "mosaic_fraction_correction": mosaic_fraction,
-            "hard_filter_details": hard_filter_details.strip(";"),
-            "hard_filter_category": hard_filter_category_string,
-            "hard_filter_decision": hard_filter_decision,
-        }
+    return (
+        obs_vaf, mosaic_fraction, hard_filter_details.strip(";"),
+        hard_filter_category_string, hard_filter_decision,
     )
 
 
@@ -3167,7 +3373,11 @@ Output_RF_features = [
     "RF_Prediction",
 ]
 
-hard_filter_result = GIAB_fp.apply(hard_filter_mode, axis=1)
+hard_filter_result = _prediction_rows(
+    GIAB_fp, hard_filter_mode,
+    ["obs_vaf_correction", "mosaic_fraction_correction", "hard_filter_details",
+     "hard_filter_category", "hard_filter_decision"],
+)
 
 # 将结果合并回原数据框
 GIAB_fp = pd.concat([GIAB_fp, hard_filter_result], axis=1)
@@ -3189,8 +3399,8 @@ if mis_or_indel == "indel":
     indel_df.columns = indel_model_features_order_for_rf_name
     indel_class_name = all_depth_indel_model.named_steps["classifier"].classes_
     if not indel_df.empty:
-        indel_prediction = all_depth_indel_model.predict(indel_df)
         indel_prediction_prob = all_depth_indel_model.predict_proba(indel_df)
+        indel_prediction = _prediction_labels(all_depth_indel_model, indel_df, indel_prediction_prob)
         indel_df["RF_Prediction"] = indel_prediction
         indel_df[indel_class_name[0]] = indel_prediction_prob[:, 0]
         indel_df[indel_class_name[1]] = indel_prediction_prob[:, 1]
@@ -3211,8 +3421,8 @@ elif mis_or_indel == "mismatch":
     mis_df = mis_df[mis_model_features_order]
     mis_class_name = all_depth_mis_model.named_steps["classifier"].classes_
     if not mis_df.empty:
-        mis_prediction = all_depth_mis_model.predict(mis_df)
         mis_prediction_prob = all_depth_mis_model.predict_proba(mis_df)
+        mis_prediction = _prediction_labels(all_depth_mis_model, mis_df, mis_prediction_prob)
         mis_df["RF_Prediction"] = mis_prediction
         mis_df[mis_class_name[0]] = mis_prediction_prob[:, 0]
         mis_df[mis_class_name[1]] = mis_prediction_prob[:, 1]
@@ -3245,7 +3455,7 @@ elif mis_or_indel == "both":
     indel_df.columns = indel_model_features_order_for_rf_name
     if not indel_df.empty:
         indel_prediction_prob = all_depth_indel_model.predict_proba(indel_df)
-        indel_prediction = all_depth_indel_model.predict(indel_df)
+        indel_prediction = _prediction_labels(all_depth_indel_model, indel_df, indel_prediction_prob)
         indel_df["RF_Prediction"] = indel_prediction
         indel_df[indel_class_name[0]] = indel_prediction_prob[:, 0]
         indel_df[indel_class_name[1]] = indel_prediction_prob[:, 1]
@@ -3263,7 +3473,7 @@ elif mis_or_indel == "both":
         indel_mosaic_df_select = pd.DataFrame(columns=Output_RF_features)
     if not mis_df.empty:
         mis_prediction_prob = all_depth_mis_model.predict_proba(mis_df)
-        mis_prediction = all_depth_mis_model.predict(mis_df)
+        mis_prediction = _prediction_labels(all_depth_mis_model, mis_df, mis_prediction_prob)
         mis_df["RF_Prediction"] = mis_prediction
         mis_df[mis_class_name[0]] = mis_prediction_prob[:, 0]
         mis_df[mis_class_name[1]] = mis_prediction_prob[:, 1]
@@ -3349,7 +3559,6 @@ final_mosaic_merge_df = pd.concat(
 #     population_panel, reference_fasta, final_mosaic_merge_df
 # )
 
-pysam_fasta = pysam.FastaFile(reference_fasta)
 if final_mosaic_merge_df.empty:
     GIAB_selected_df.index = GIAB_selected_df["str_id"]
     mosaic_df_select_rf_selected = mosaic_df_select_rf[mosaic_df_select_rf.index.isin(list(GIAB_selected_df.index))]
