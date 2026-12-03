@@ -3,8 +3,10 @@
 
 Rows = method x repeat structure, columns = mutation type, series = motif
 length. x = number mutant cell / 10; y = fraction of rows with detection Yes.
+The table may be gzipped (compression is inferred from the `.gz` suffix).
 
-    python plot_simulation.py --table data.tsv [--out figure.pdf] [--label NAME]
+    python plot_simulation.py [--table tables/simulation.tsv.gz] [--out figure.pdf]
+                             [--label NAME]
 """
 import argparse
 import os
@@ -23,6 +25,8 @@ STRUCTS = ["Non-interrupted", "Interrupted"]
 MUTS = ["insertion", "deletion", "mismatch"]
 STYLES = [":", "-", "--", "-."]
 MARKERS = ["o", "s", "^", "D", "v", "P", "X"]
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_TABLE = os.path.join(HERE, "tables", "simulation.tsv.gz")
 
 
 def ordered(values, preferred):
@@ -33,14 +37,18 @@ def ordered(values, preferred):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--table", required=True)
+    ap.add_argument("--table", default=DEFAULT_TABLE,
+                    help="input table (default: tables/simulation.tsv.gz)")
     ap.add_argument("--out", help="output PDF (default: input name with .pdf)")
     ap.add_argument("--label", default="BayesMonSTR-Nonphasable",
                     help="legend label for the line series")
     a = ap.parse_args()
-    out = a.out or os.path.splitext(a.table)[0] + ".pdf"
+    # Default next to the table with the table's own stem: drop `.gz` first so
+    # table8.tsv.gz -> table8.pdf, not table8.tsv.pdf.
+    base = a.table[:-3] if a.table.endswith(".gz") else a.table
+    out = a.out or os.path.splitext(base)[0] + ".pdf"
 
-    t = pd.read_csv(a.table, sep="\t")
+    t = pd.read_csv(a.table, sep="\t", compression="infer")
     missing = [c for c in COLS if c not in t]
     if missing:
         raise SystemExit(f"missing column(s): {missing}")
