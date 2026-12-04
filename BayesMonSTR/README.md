@@ -237,18 +237,6 @@ Genotyping writes `str_gt.vcf`, a standard VCF, and `str_gt.features.tsv`, the
 same records with the model features appended. `mosaic.py` reads
 `str_gt.features.tsv`; use `str_gt.vcf` with standard VCF tools.
 
-`str_gt.vcf` can be read directly with `pysam`:
-
-```python
-import pysam
-
-with pysam.VariantFile("str_gt.vcf") as vcf:
-    for rec in vcf:
-        print(rec.chrom, rec.pos, rec.id)
-
-# 16 72671356 Human_STR_545109
-# 2 140148286 Human_STR_777558
-```
 
 ## Docker
 

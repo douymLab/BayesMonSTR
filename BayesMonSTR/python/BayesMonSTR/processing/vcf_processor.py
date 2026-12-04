@@ -31,6 +31,18 @@ def get_n_vcf_columns(info):
     return 9 + len(get_sample_names(info))
 
 
+def get_contig_meta(ref_path):
+    """Return ``##contig`` header lines derived from the reference FASTA."""
+    try:
+        with pysam.FastaFile(ref_path) as fa:
+            return "".join(
+                f"##contig=<ID={name},length={length}>\n"
+                for name, length in zip(fa.references, fa.lengths)
+            )
+    except (OSError, ValueError):
+        return ""
+
+
 def write_records(prefix, results, n_vcf_cols):
     """Append records to ``prefix.vcf`` and ``prefix.features.tsv``
 
@@ -91,9 +103,8 @@ def generate_vcf(args, info, results, results_un=None):
         + "\n"
         + "##reference="
         + args.ref
-        # + "\n"
-        # + "##contig=<ID=chr1,length=248956422>"  # to-do
         + "\n"
+        + get_contig_meta(args.ref)
         + r"""##phasing=partial
 ##INFO=<ID=DP,Number=1,Type=Integer,Description="Total Depth">
 ##INFO=<ID=DPSC,Number=1,Type=Integer,Description="Total Depth For Single Cell Samples">

@@ -839,7 +839,7 @@ def scTRcaller(args, info, region_dict, phase_info=None, is_denovo_stutter=True)
         # hapStutterEM.total_allele_pool.remove(hapStutterEM.ref_allele)
         vcf_data = [
             region_dict["chr"],
-            region_dict["start"],
+            int(region_dict["start"] - len(hapStutterEM.ref_allele[0])),
             region_dict["name"],
             tools.desegmentation(hapStutterEM.ref_allele),
             (
@@ -877,16 +877,16 @@ def scTRcaller(args, info, region_dict, phase_info=None, is_denovo_stutter=True)
                     (
                         f"{hapStutterEM.total_allele_pool.index(j)}->{hapStutterEM.total_allele_pool.index(k)}"
                         if mu
-                        else "NA"
+                        else "."
                     )
                     for j, k, mu, _, _, _ in hapStutterEM.mu_mosaic
                 ),
                 ",".join(
-                    f"{len(j[1])}->{len(k[1])}" if mu else "NA"
+                    f"{len(j[1])}->{len(k[1])}" if mu else "."
                     for j, k, mu, _, _, _ in hapStutterEM.mu_mosaic
                 ),
                 ",".join(
-                    f"{mu:.3f}" if mu else "NA"
+                    f"{mu:.3f}" if mu else "."
                     for _, _, mu, _, _, _ in hapStutterEM.mu_mosaic
                 ),
                 ",".join(
